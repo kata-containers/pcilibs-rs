@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::nvlink::ManagementFunction;
-use crate::{attr_hex, context, failed, normalize_bdf, nvlink, Sysfs};
+use crate::{attr_hex, attr_id, context, normalize_bdf, nvlink, Sysfs};
 use std::{fs, io};
 
 /// A VGA or 3D controller function of any vendor.
@@ -94,19 +94,11 @@ pub fn discover_with_catalog(
         .iter()
         .map(|gpu| {
             let path = sysfs.devices().join(&gpu.bdf);
-            let read_id = |name| {
-                u16::try_from(attr_hex(&path, name)?).map_err(|_| {
-                    failed(
-                        io::ErrorKind::InvalidData,
-                        format!("{}: {name} exceeds 16 bits", path.display()),
-                    )
-                })
-            };
             Ok(crate::platform::GpuIdentity::new(
-                read_id("vendor")?,
-                read_id("device")?,
-                read_id("subsystem_vendor")?,
-                read_id("subsystem_device")?,
+                attr_id(&path, "vendor")?,
+                attr_id(&path, "device")?,
+                attr_id(&path, "subsystem_vendor")?,
+                attr_id(&path, "subsystem_device")?,
             ))
         })
         .collect::<io::Result<Vec<_>>>()?;

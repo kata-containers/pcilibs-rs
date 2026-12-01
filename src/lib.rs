@@ -38,7 +38,7 @@ mod linux;
 #[cfg(feature = "std")]
 pub use linux::*;
 #[cfg(feature = "std")]
-pub(crate) use linux::{context, failed};
+pub(crate) use linux::{attr_id, context, failed};
 
 pub fn parse_hex_id(text: &str) -> Option<u32> {
     let text = text.trim();
