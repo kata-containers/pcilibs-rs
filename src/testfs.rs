@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
+use crate::platform::{vendor, CLASS_BRIDGE_OTHER};
 use crate::{normalize_bdf, Sysfs};
 
 /// A sysfs tree, kept alive by the handle: dropping it removes the tree.
@@ -149,6 +150,14 @@ impl Fake {
         write_va(&self.device(address), sw_mng);
     }
 
+    /// An NVSwitch with the device ID given.  [`A100_NVSWITCH`] and
+    /// [`H100_NVSWITCH`] are the IDs pci.ids names.  A test of one
+    /// generation needs no ID of its own.
+    pub fn add_nvswitch(&self, address: &str, device: u16) {
+        let class = CLASS_BRIDGE_OTHER << 8;
+        self.add_pci_device(address, vendor::NVIDIA as u16, device, class, None);
+    }
+
     pub fn set_register(&self, address: &str, offset: u64, value: u32) {
         fs::OpenOptions::new()
             .write(true)
@@ -267,6 +276,11 @@ fn pci_function(sysfs: &Sysfs, address: &str, vendor: u16, device: u16, class: u
 /// A ConnectX-7 as an InfiniBand controller: vendor, device, 24-bit class.
 const CONNECTX7_IB: (u16, u16, u32) = (0x15b3, 0x1021, 0x020700);
 
+/// The LR10 switch of DGX and HGX A100.  pci.ids: `GA100 [A100 NVSwitch]`.
+pub const A100_NVSWITCH: u16 = 0x1af1;
+/// The LS10 switch of DGX and HGX H100.  pci.ids: `GH100 [H100 NVSwitch]`.
+pub const H100_NVSWITCH: u16 = 0x22a3;
+
 /// Add one fake cdev `vfio<n>` with the given PCI `vendor`, `device` and
 /// 24-bit `class`.  The function sits alone on bus `n & 0xff` of domain
 /// `n >> 8`, so every cdev number below 2^24 gets an address of its own;
@@ -347,6 +361,31 @@ mod tests {
         let driver = fake.driver("vfio-pci");
         assert!(driver.join("0000:65:00.0").is_symlink());
         assert!(!driver.join("65:00.0").exists());
+    }
+
+    /// A consumer's test relies on three facts.  pci.ids names each constant.
+    /// Each constant is of the generation its name says.  `add_nvswitch`
+    /// writes the class nvidia.ko binds.
+    #[test]
+    fn the_nvswitch_fixture_ids_classify_as_their_generations() {
+        use crate::platform::is_nvswitch;
+        use crate::platform::NvSwitchGeneration::{self, Lr10, Ls10};
+
+        let fake = fake();
+        for (address, device, generation, name) in [
+            ("0000:03:00.0", A100_NVSWITCH, Lr10, "A100 NVSwitch"),
+            ("0000:04:00.0", H100_NVSWITCH, Ls10, "H100 NVSwitch"),
+        ] {
+            let named = crate::pci_ids::Device::from_vid_pid(vendor::NVIDIA as u16, device);
+            assert!(named.is_some_and(|named| named.name().contains(name)));
+            fake.add_nvswitch(address, device);
+            let path = fake.device(address);
+            let attr = |name| crate::attr_hex(&path, name).unwrap();
+            assert!(is_nvswitch(attr("vendor"), attr("class")));
+            assert_eq!(attr("class"), 0x068000);
+            assert_eq!(crate::attr_id(&path, "device").unwrap(), device);
+            assert_eq!(NvSwitchGeneration::from_device_id(device), Some(generation));
+        }
     }
 
     /// The identity lives on the function; the vfio-dev entry only links to
