@@ -28,6 +28,7 @@ use std::io::{self, Read};
 use std::net::Ipv6Addr;
 use std::path::Path;
 
+use crate::platform::is_nvswitch;
 use crate::platform::linux::{pci_functions, PciFunction};
 use crate::{attr_hex, context, failed, normalize_bdf, slot, Sysfs};
 
@@ -69,16 +70,12 @@ impl ManagementPort {
     }
 }
 
-fn is_switch(function: &PciFunction) -> bool {
-    function.vendor == NVIDIA && function.class >> 8 == 0x0680
-}
-
 /// H100/H200 expose switches on PCI; ConnectX-managed switches need VPD discovery.
 /// Return candidates without BAR access so this works before driver loading.
 pub fn discover_switches(sysfs: &Sysfs) -> io::Result<Vec<String>> {
     Ok(pci_functions(sysfs)?
         .into_iter()
-        .filter(is_switch)
+        .filter(|function| is_nvswitch(function.vendor, function.class))
         .map(|device| device.bdf)
         .collect())
 }
@@ -91,7 +88,7 @@ pub(crate) fn discover_fabric(
     let mut mellanox = Vec::new();
     let mut management_slots = BTreeSet::new();
     for function in functions {
-        if is_switch(function) {
+        if is_nvswitch(function.vendor, function.class) {
             switches.push(function.bdf.clone());
         } else if function.vendor == MELLANOX {
             let device_path = sysfs.devices().join(&function.bdf);
@@ -291,6 +288,16 @@ mod tests {
 
     fn management_ports(fake: &Fake) -> io::Result<Vec<ManagementPort>> {
         discover(&fake.sysfs)?.management_ports(&fake.sysfs)
+    }
+
+    #[test]
+    fn a_switch_with_a_programming_interface_is_a_direct_switch() {
+        let switch = "0000:03:00.0";
+        let fake = testfs::fake();
+        fake.add_pci_device(switch, 0x10de, 0x22a3, 0x068001, None);
+        let topology = discover(&fake.sysfs).unwrap();
+        assert_eq!(topology.fabric().collect::<Vec<_>>(), [switch]);
+        assert_eq!(discover_switches(&fake.sysfs).unwrap(), [switch]);
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub mod vendor {
 
 pub const CLASS_VGA_CONTROLLER: u32 = 0x0300;
 pub const CLASS_3D_CONTROLLER: u32 = 0x0302;
+pub const CLASS_BRIDGE_OTHER: u32 = 0x0680;
 
 pub const fn is_gpu_class(class: u32) -> bool {
     matches!(class >> 8, CLASS_VGA_CONTROLLER | CLASS_3D_CONTROLLER)
@@ -31,6 +32,15 @@ pub const fn is_gpu_class(class: u32) -> bool {
 
 pub const fn is_nvidia_gpu(vendor: u32, class: u32) -> bool {
     vendor == self::vendor::NVIDIA && is_gpu_class(class)
+}
+
+/// The vendor and class nvidia.ko binds as an NVSwitch (`nvswitch_pci_table`
+/// in open-gpu-kernel-modules `kernel-open/nvidia/linux_nvswitch.c`). The
+/// driver also requires programming interface 0 and a device ID in its lists.
+/// This predicate tests neither. nvidia.ko does not bind a function without
+/// both. The topology still reports a direct NVSwitch fabric for it.
+pub const fn is_nvswitch(vendor: u32, class: u32) -> bool {
+    vendor == self::vendor::NVIDIA && class >> 8 == CLASS_BRIDGE_OTHER
 }
 
 /// [`is_nvidia_gpu`] on the raw sysfs `vendor` and `class` attribute strings
@@ -174,6 +184,34 @@ mod tests {
         }
         assert!(is_gpu_class(GPU_VGA));
         assert!(!is_gpu_class(NVSWITCH));
+    }
+
+    #[test]
+    fn an_nvswitch_is_an_nvidia_other_bridge_function() {
+        const NVSWITCH: u32 = 0x068000;
+        const NVSWITCH_WITH_A_PROGRAMMING_INTERFACE: u32 = NVSWITCH | 0x01;
+        const PCI_BRIDGE: u32 = 0x060400;
+        const HOST_BRIDGE: u32 = 0x060000;
+        const GPU_3D: u32 = CLASS_3D_CONTROLLER << 8;
+        const USB_CONTROLLER: u32 = 0x0c0330;
+        const AMD: u32 = 0x1002;
+
+        for (vendor, class, expected) in [
+            (vendor::NVIDIA, NVSWITCH, true),
+            (vendor::NVIDIA, NVSWITCH_WITH_A_PROGRAMMING_INTERFACE, true),
+            (vendor::NVIDIA, PCI_BRIDGE, false),
+            (vendor::NVIDIA, HOST_BRIDGE, false),
+            (vendor::NVIDIA, GPU_3D, false),
+            (vendor::NVIDIA, USB_CONTROLLER, false),
+            (vendor::MELLANOX, NVSWITCH, false),
+            (AMD, NVSWITCH, false),
+        ] {
+            assert_eq!(
+                is_nvswitch(vendor, class),
+                expected,
+                "{vendor:#x} {class:#08x}"
+            );
+        }
     }
 
     #[test]
