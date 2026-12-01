@@ -53,7 +53,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::platform::{is_gpu_class, vendor};
+use crate::platform::{is_gpu_class, vendor, NvSwitchGeneration};
 use crate::{attr_hex, normalize_bdf, poll, PciDev, Sysfs};
 use fsp::FspRpc;
 
@@ -446,19 +446,26 @@ fn ppcie_state(reg: u32, bit: u32) -> PpcieMode {
     }
 }
 
-/// One NVSwitch generation, keyed by `NV_PMC_BOOT_0` rather than PCI
-/// device id — switches have no distinguishing id (gpu-admin-tools
-/// `NVSWITCH_MAP`).
+/// One PPCIE-capable NVSwitch generation. Two values name it. `generation`
+/// follows from the PCI device ID ([`NvSwitchGeneration::from_device_id`]).
+/// That ID is readable before BAR access. `boot0` is what the mapped switch
+/// reports in `NV_PMC_BOOT_0`. gpu-admin-tools keeps both keys:
+/// `_NVSWITCH_METADATA` in `gpu/properties.py` and `NVSWITCH_MAP` in
+/// `nvidia_gpu_tools.py`.
 pub struct Switch {
     pub name: &'static str,
+    pub generation: NvSwitchGeneration,
     pub boot0: u32,
     /// Reads 0xff once the FSP has finished booting the switch.
     pub boot_complete: u32,
 }
 
-/// LimeRock (gen2, boot0 0x6000a1) is absent: no FSP, so no PRC knobs.
+/// LimeRock ([`NvSwitchGeneration::Lr10`], boot0 0x6000a1) is absent. It has
+/// no FSP and therefore no PRC knobs (gpu-admin-tools `nvidia_gpu_tools.py`:
+/// `has_fsp` is `is_laguna_plus`).
 pub const SWITCHES: &[Switch] = &[Switch {
     name: "NVSwitch_gen3",
+    generation: NvSwitchGeneration::Ls10,
     boot0: 0x7000a1,
     boot_complete: 0x660bc,
 }];
@@ -467,8 +474,20 @@ pub fn switch_for(boot0: u32) -> Option<&'static Switch> {
     SWITCHES.iter().find(|s| s.boot0 == boot0)
 }
 
-/// PCI addresses of all NVIDIA NVSwitches on the node, sorted.  Generation
-/// is only knowable from BAR0, so [`NvSwitch::open`] does that check.
+/// The row for the PCI device ID of a function
+/// [`crate::platform::is_nvswitch`] accepts, without opening it.  `None` for
+/// LimeRock and for an ID in neither driver list.  LimeRock has no PPCIE.
+/// The row follows from the device ID alone.  It is also the row for the
+/// eight bridge IDs of the LS10 driver list.  [`NvSwitch::open`] checks
+/// `NV_PMC_BOOT_0` of the mapped function.
+pub fn switch_for_device(device: u16) -> Option<&'static Switch> {
+    let generation = NvSwitchGeneration::from_device_id(device)?;
+    SWITCHES.iter().find(|s| s.generation == generation)
+}
+
+/// PCI addresses of all NVIDIA NVSwitches on the node, sorted.  Every
+/// generation is listed, with or without PPCIE.  [`NvSwitch::open`] returns
+/// an error for a switch without PPCIE.
 pub fn discover_switches(sysfs: &Sysfs) -> Result<Vec<String>> {
     crate::nvlink::discover_switches(sysfs).context("discover NVSwitch PCI functions")
 }
@@ -577,10 +596,14 @@ mod tests {
     const GR102: u16 = 0x3080;
     /// A100: enumerable, but no CC.
     const AMPERE: u16 = 0x20b0;
-    /// An NVSwitch, which is known by its class and not this id.
-    const NVSWITCH: u16 = 0x22a3;
+    /// The NVSwitch of H100, an LS10, and the `NV_PMC_BOOT_0` gpu-admin-tools
+    /// pairs with it.
+    const NVSWITCH: u16 = testfs::H100_NVSWITCH;
     const NVSWITCH_CLASS: u32 = 0x068000;
     const NVSWITCH_GEN3: u32 = 0x7000a1;
+    /// The NVSwitch of A100, an LR10, and its `NV_PMC_BOOT_0` likewise.
+    const LIMEROCK: u16 = testfs::A100_NVSWITCH;
+    const LIMEROCK_BOOT0: u32 = 0x6000a1;
     const GPU_CLASS: u32 = 0x030200;
 
     /// The registers here sit megabytes apart, so a BAR0 file is sparse.
@@ -792,7 +815,29 @@ mod tests {
     fn switch_lookup_is_laguna_plus_only() {
         assert_eq!(switch_for(0x7000a1).unwrap().name, "NVSwitch_gen3");
         assert_eq!(switch_for(0x7000a1).unwrap().boot_complete, 0x660bc);
-        assert!(switch_for(0x6000a1).is_none(), "LimeRock has no FSP");
+        assert!(switch_for(LIMEROCK_BOOT0).is_none(), "LimeRock has no FSP");
+    }
+
+    /// One row holds both keys.  [`NvSwitch::open`] checks `NV_PMC_BOOT_0`
+    /// alone.
+    #[test]
+    fn the_device_id_and_boot0_of_a_switch_find_the_same_row() {
+        let by_device = switch_for_device(NVSWITCH).unwrap();
+
+        assert!(std::ptr::eq(by_device, switch_for(NVSWITCH_GEN3).unwrap()));
+        for bridge in 0x22a8..=0x22af {
+            assert!(
+                switch_for_device(bridge).is_some_and(|row| std::ptr::eq(by_device, row)),
+                "{bridge:#06x} is in the LS10 driver list"
+            );
+        }
+        assert_eq!(by_device.generation, NvSwitchGeneration::Ls10);
+        assert!(switch_for_device(LIMEROCK).is_none(), "LimeRock has no FSP");
+        assert!(
+            switch_for_device(0x22b0).is_none(),
+            "in neither driver list"
+        );
+        assert!(switch_for_device(GH100).is_none(), "a GPU");
     }
 
     #[rstest]
@@ -838,11 +883,12 @@ mod tests {
         );
     }
 
-    /// Class rather than device id: switches have no distinguishing one.
+    /// Vendor and class make a function a switch.  The device id only names
+    /// its generation.  A LimeRock is listed beside a Laguna.
     #[rstest]
     fn switch_discovery_lists_nvidia_bridges_in_address_order(fake: Fake) {
-        fake.add_pci_device("0000:0a:00.0", 0x10de, NVSWITCH, NVSWITCH_CLASS, None);
-        fake.add_pci_device("0000:09:00.0", 0x10de, NVSWITCH, NVSWITCH_CLASS, None);
+        fake.add_nvswitch("0000:0a:00.0", NVSWITCH);
+        fake.add_nvswitch("0000:09:00.0", LIMEROCK);
         fake.add_pci_device("0000:0b:00.0", 0x1af4, 0x1000, NVSWITCH_CLASS, None);
         fake.add_pci_device("0000:0c:00.0", 0x10de, GH100, GPU_CLASS, None);
         std::fs::create_dir(fake.sysfs.devices().join("not-an-address")).unwrap();
@@ -1276,16 +1322,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::another_vendor(0x1af4, NVSWITCH_GEN3, "is not NVIDIA")]
-    #[case::bar0_inaccessible(0x10de, 0xffff_ffff, "BAR0 not accessible")]
-    #[case::limerock(0x10de, 0x6000a1, "not a PPCIE-capable NVSwitch")]
+    #[case::another_vendor(0x1af4, NVSWITCH, NVSWITCH_GEN3, "is not NVIDIA")]
+    #[case::bar0_inaccessible(0x10de, NVSWITCH, 0xffff_ffff, "BAR0 not accessible")]
+    #[case::limerock(0x10de, LIMEROCK, LIMEROCK_BOOT0, "not a PPCIE-capable NVSwitch")]
     fn opening_refuses_what_is_not_a_ppcie_capable_switch(
         fake: Fake,
         #[case] vendor: u16,
+        #[case] device: u16,
         #[case] boot0: u32,
         #[case] expected: &str,
     ) {
-        fake.add_mappable_device(BDF, vendor, NVSWITCH, NVSWITCH_CLASS, BAR0_LEN);
+        fake.add_mappable_device(BDF, vendor, device, NVSWITCH_CLASS, BAR0_LEN);
         fake.set_register(BDF, NV_PMC_BOOT_0 as u64, boot0);
 
         let err = why(NvSwitch::open_in(&fake.sysfs, BDF));
