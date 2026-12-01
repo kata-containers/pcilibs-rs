@@ -1,6 +1,7 @@
 // Copyright (c) NVIDIA CORPORATION
 // SPDX-License-Identifier: Apache-2.0
 
+use super::NvSwitchGeneration;
 use crate::nvlink::ManagementFunction;
 use crate::{attr_hex, attr_id, context, normalize_bdf, nvlink, Sysfs};
 use std::{fs, io};
@@ -22,6 +23,24 @@ pub struct NetworkFunction {
     pub vendor: u32,
 }
 
+/// An NVSwitch that is a PCI function of its own. [`super::is_nvswitch`]
+/// accepts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchFunction {
+    pub bdf: String,
+    /// The PCI device ID the scan read. A consumer can report an ID in
+    /// neither driver list without a second read of sysfs.
+    pub device: u16,
+}
+
+impl SwitchFunction {
+    /// `None` for a device ID in neither driver list. Such a function stays
+    /// in the topology. Vendor and class decide what belongs to the fabric.
+    pub fn generation(&self) -> Option<NvSwitchGeneration> {
+        NvSwitchGeneration::from_device_id(self.device)
+    }
+}
+
 /// Lists are sorted by canonical BDF so boot-time selection is deterministic.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Topology {
@@ -29,8 +48,9 @@ pub struct Topology {
     /// an NVIDIA one. Include pre-CC GPUs so init policy does not depend on CC
     /// support.
     pub gpus: Vec<GpuFunction>,
-    /// Bridge class identifies candidates; BAR0 must confirm their generation.
-    pub switches: Vec<String>,
+    /// Vendor and bridge class identify a switch. The device ID read in the
+    /// same scan names its generation. Neither needs BAR access.
+    pub switches: Vec<SwitchFunction>,
     /// Include sibling PFs because full-capability PFs may lack the VPD marker.
     pub management_functions: Vec<ManagementFunction>,
     /// Every network controller, the management PFs among them, in BDF order.
@@ -57,6 +77,22 @@ impl Topology {
         )
     }
 
+    /// The generation all direct NVSwitches have, from the device IDs the
+    /// scan read. Fabric Manager settings differ by generation. Its user
+    /// guide calls `ABORT_CUDA_JOBS_ON_FM_EXIT` "not effective on DGX H100
+    /// and NVIDIA HGX H100 and later NVSwitch-based systems". `None` when
+    /// there is no direct switch, when a device ID is in neither driver
+    /// list, or when the switches are of different generations.
+    /// [`Topology::switches`] holds the device IDs that tell the three
+    /// apart.
+    pub fn switch_generation(&self) -> Option<NvSwitchGeneration> {
+        let mut generations = self.switches.iter().map(SwitchFunction::generation);
+        let first = generations.next()??;
+        generations
+            .all(|generation| generation == Some(first))
+            .then_some(first)
+    }
+
     /// The node's NVSwitch fabric as PCI functions, switches then management
     /// functions: what Shared NVSwitch mode passes through or manages as one
     /// unit (NVIDIA HGX integration guide, release 19.0, §3.2.2).  On HGX
@@ -68,7 +104,7 @@ impl Topology {
     pub fn fabric(&self) -> impl Iterator<Item = &str> {
         self.switches
             .iter()
-            .map(String::as_str)
+            .map(|switch| switch.bdf.as_str())
             .chain(self.management_functions.iter().map(|f| f.bdf.as_str()))
     }
 }
@@ -230,7 +266,12 @@ mod tests {
     fn fabric_is_the_switch_chips_then_the_management_pfs() {
         let topology = Topology {
             gpus: Vec::new(),
-            switches: vec!["0000:03:00.0".to_owned(), "0000:04:00.0".to_owned()],
+            switches: ["0000:03:00.0", "0000:04:00.0"]
+                .map(|bdf| SwitchFunction {
+                    bdf: bdf.to_owned(),
+                    device: testfs::H100_NVSWITCH,
+                })
+                .into(),
             management_functions: vec![ManagementFunction {
                 bdf: "0000:05:00.0".to_owned(),
                 sw_mng: true,

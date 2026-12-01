@@ -29,8 +29,8 @@ use std::net::Ipv6Addr;
 use std::path::Path;
 
 use crate::platform::is_nvswitch;
-use crate::platform::linux::{pci_functions, PciFunction};
-use crate::{attr_hex, context, failed, normalize_bdf, slot, Sysfs};
+use crate::platform::linux::{pci_functions, PciFunction, SwitchFunction};
+use crate::{attr_hex, attr_id, context, failed, normalize_bdf, slot, Sysfs};
 
 // Preserve the original discovery API for existing callers.
 pub use crate::platform::{discover_gpus, discover_topology as discover, GpuFunction, Topology};
@@ -70,8 +70,10 @@ impl ManagementPort {
     }
 }
 
-/// H100/H200 expose switches on PCI; ConnectX-managed switches need VPD discovery.
-/// Return candidates without BAR access so this works before driver loading.
+/// A100 and H100/H200 expose switches on PCI. ConnectX-managed switches need
+/// VPD discovery. This reads no BAR and works before a driver is loaded. It
+/// does not read the device ID. [`discover`] reads the ID into
+/// [`Topology::switches`] and fails when it is unreadable.
 pub fn discover_switches(sysfs: &Sysfs) -> io::Result<Vec<String>> {
     Ok(pci_functions(sysfs)?
         .into_iter()
@@ -83,13 +85,19 @@ pub fn discover_switches(sysfs: &Sysfs) -> io::Result<Vec<String>> {
 pub(crate) fn discover_fabric(
     sysfs: &Sysfs,
     functions: &[PciFunction],
-) -> io::Result<(Vec<String>, Vec<ManagementFunction>)> {
+) -> io::Result<(Vec<SwitchFunction>, Vec<ManagementFunction>)> {
     let mut switches = Vec::new();
     let mut mellanox = Vec::new();
     let mut management_slots = BTreeSet::new();
     for function in functions {
         if is_nvswitch(function.vendor, function.class) {
-            switches.push(function.bdf.clone());
+            // Read for switches alone. An unreadable device ID of an
+            // unrelated function must not fail the scan.
+            let device = attr_id(&sysfs.devices().join(&function.bdf), "device")?;
+            switches.push(SwitchFunction {
+                bdf: function.bdf.clone(),
+                device,
+            });
         } else if function.vendor == MELLANOX {
             let device_path = sysfs.devices().join(&function.bdf);
             // A shared slot does not make an SR-IOV VF a management PF.
@@ -270,7 +278,9 @@ fn management_guid(path: &Path) -> io::Result<Option<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testfs::{self, vpd, Fake, SW_MNG};
+    use crate::platform::FabricInterface;
+    use crate::platform::NvSwitchGeneration::{self, Lr10, Ls10};
+    use crate::testfs::{self, vpd, Fake, A100_NVSWITCH as A100, H100_NVSWITCH as H100, SW_MNG};
     use rstest::rstest;
 
     fn port(fake: &Fake, ib: &str, number: u32, mask: &str, gid: &str) {
@@ -304,13 +314,7 @@ mod tests {
     fn h100_baseboard_discovers_four_switches_and_eight_gpus_without_drivers() {
         let fake = testfs::fake();
         for bus in 3..7 {
-            fake.add_pci_device(
-                &format!("0000:{bus:02x}:00.0"),
-                0x10de,
-                0x22a3,
-                0x068000,
-                None,
-            );
+            fake.add_nvswitch(&format!("0000:{bus:02x}:00.0"), H100);
         }
         for bus in 0x40..0x48 {
             fake.add_pci_device(
@@ -325,15 +329,20 @@ mod tests {
         fake.add_pci_device("0000:02:00.0", 0x10de, 1, 0x040300, None);
         fs::create_dir(fake.sysfs.devices().join("not-a-bdf")).unwrap();
         let topology = discover(&fake.sysfs).unwrap();
+        let switches = [
+            "0000:03:00.0",
+            "0000:04:00.0",
+            "0000:05:00.0",
+            "0000:06:00.0",
+        ];
         assert_eq!(
             topology.switches,
-            [
-                "0000:03:00.0",
-                "0000:04:00.0",
-                "0000:05:00.0",
-                "0000:06:00.0"
-            ]
+            switches.map(|bdf| SwitchFunction {
+                bdf: bdf.to_owned(),
+                device: H100,
+            })
         );
+        assert_eq!(topology.switch_generation(), Some(Ls10));
         assert_eq!(topology.gpus.len(), 8);
         assert!(topology.management_functions.is_empty());
         assert_eq!(
@@ -344,8 +353,117 @@ mod tests {
                 .map(|gpu| gpu.bdf.clone())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(discover_switches(&fake.sysfs).unwrap(), topology.switches);
-        assert_eq!(topology.fabric().collect::<Vec<_>>(), topology.switches);
+        assert_eq!(discover_switches(&fake.sysfs).unwrap(), switches);
+        assert_eq!(topology.fabric().collect::<Vec<_>>(), switches);
+    }
+
+    const SWITCH: &str = "0000:03:00.0";
+    /// In neither driver list: the first ID after the LS10 list.
+    const UNLISTED: u16 = 0x22b0;
+
+    /// One switch per bus from [`SWITCH`] on, with the device IDs given.
+    fn add_switches(fake: &Fake, devices: &[u16]) {
+        for (bus, device) in (3..).zip(devices) {
+            fake.add_nvswitch(&format!("0000:{bus:02x}:00.0"), *device);
+        }
+    }
+
+    #[rstest]
+    #[case::a100(&[A100; 6], Some(Lr10))]
+    #[case::first_lr10_id(&[0x1ae8], Some(Lr10))]
+    #[case::last_lr10_id(&[0x1aff], Some(Lr10))]
+    #[case::h100(&[H100; 4], Some(Ls10))]
+    #[case::two_ids_of_one_generation(&[0x22a0, H100], Some(Ls10))]
+    #[case::unlisted_id(&[UNLISTED; 4], None)]
+    #[case::unlisted_id_among_listed_ones(&[H100, UNLISTED, H100], None)]
+    #[case::unlisted_id_after_listed_ones(&[H100, H100, UNLISTED], None)]
+    #[case::two_generations(&[A100, H100], None)]
+    #[case::two_generations_in_the_other_order(&[H100, A100], None)]
+    #[case::another_generation_after_two_of_one(&[A100, A100, H100], None)]
+    fn direct_switches_have_a_generation_only_when_all_device_ids_name_the_same_one(
+        #[case] devices: &[u16],
+        #[case] expected: Option<NvSwitchGeneration>,
+    ) {
+        let fake = testfs::fake();
+        add_switches(&fake, devices);
+        let topology = discover(&fake.sysfs).unwrap();
+        assert_eq!(topology.switch_generation(), expected);
+        // Every switch keeps the ID read for it. That ID gives the switch
+        // a generation of its own.
+        assert_eq!(
+            topology
+                .switches
+                .iter()
+                .map(|switch| (switch.device, switch.generation()))
+                .collect::<Vec<_>>(),
+            devices
+                .iter()
+                .map(|device| (*device, NvSwitchGeneration::from_device_id(*device)))
+                .collect::<Vec<_>>()
+        );
+        // Membership of the fabric does not depend on the generation.
+        assert_eq!(topology.fabric_interface(), FabricInterface::DirectNvSwitch);
+        assert_eq!(topology.fabric().count(), devices.len());
+    }
+
+    #[test]
+    fn a_topology_without_direct_switches_has_no_switch_generation() {
+        let fake = testfs::fake();
+        fake.add_connectx("0000:05:00.0", true);
+        let topology = discover(&fake.sysfs).unwrap();
+        assert_eq!(topology.fabric_interface(), FabricInterface::ConnectX);
+        assert_eq!(topology.switch_generation(), None);
+        assert_eq!(Topology::default().switch_generation(), None);
+    }
+
+    /// Vendor and class decide what a switch is, before the device ID. The
+    /// classes here are not a claim about what hardware reports for these
+    /// IDs.
+    #[rstest]
+    #[case::ls10_bridge_id_on_a_pci_bridge_class(0x22a8, 0x060400)]
+    #[case::lr10_id_on_a_host_bridge_class(A100, 0x060000)]
+    fn a_switch_device_id_on_another_class_is_not_a_switch(
+        #[case] device: u16,
+        #[case] class: u32,
+    ) {
+        let fake = testfs::fake();
+        fake.add_pci_device(SWITCH, 0x10de, device, class, None);
+        let topology = discover(&fake.sysfs).unwrap();
+        assert!(topology.switches.is_empty());
+        assert_eq!(topology.fabric_interface(), FabricInterface::None);
+    }
+
+    #[rstest]
+    #[case::not_hex(Some("garbage"), io::ErrorKind::InvalidData)]
+    #[case::wider_than_an_id(Some("0x10000"), io::ErrorKind::InvalidData)]
+    #[case::missing(None, io::ErrorKind::NotFound)]
+    fn a_switch_device_id_that_cannot_be_read_fails_the_scan(
+        #[case] device: Option<&str>,
+        #[case] expected: io::ErrorKind,
+    ) {
+        let fake = testfs::fake();
+        fake.add_nvswitch(SWITCH, A100);
+        let attribute = fake.device(SWITCH).join("device");
+        match device {
+            Some(text) => fs::write(attribute, text).unwrap(),
+            None => fs::remove_file(attribute).unwrap(),
+        }
+        assert_eq!(discover(&fake.sysfs).unwrap_err().kind(), expected);
+        // The address list does not read the ID.
+        assert_eq!(discover_switches(&fake.sysfs).unwrap(), [SWITCH]);
+    }
+
+    #[test]
+    fn only_a_switch_has_its_device_id_read() {
+        let fake = testfs::fake();
+        fake.add_pci_device("0000:40:00.0", 0x10de, 0x2330, 0x030200, None);
+        fake.add_connectx("0000:05:00.0", true);
+        for bdf in ["0000:40:00.0", "0000:05:00.0"] {
+            fs::remove_file(fake.device(bdf).join("device")).unwrap();
+        }
+        let topology = discover(&fake.sysfs).unwrap();
+        assert_eq!(topology.gpus.len(), 1);
+        assert_eq!(topology.management_functions.len(), 1);
     }
 
     #[rstest]

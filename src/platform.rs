@@ -12,7 +12,7 @@ mod nvswitch;
 #[cfg(feature = "std")]
 pub use linux::{
     discover, discover_gpus, discover_topology, discover_with_catalog, DetectedPlatform,
-    GpuFunction, NetworkFunction, Topology,
+    GpuFunction, NetworkFunction, SwitchFunction, Topology,
 };
 pub use nvswitch::NvSwitchGeneration;
 
