@@ -310,13 +310,14 @@ cargo llvm-cov --all-features --workspace \
 
 ## License
 
-Apache-2.0, except for the in-band confidential computing code, which is MIT
-under NVIDIA's copyright:
+Apache-2.0, except for the in-band confidential computing code and the
+NVSwitch device-ID lists, which are MIT under NVIDIA's copyright:
 
 | Path | License |
 | --- | --- |
 | `src/cc/`, `src/gpu.rs`, `src/gpu/chips.rs`, `data/pci-devices.catalog` | MIT — a Rust port of the CC subset of NVIDIA's [`gpu-admin-tools`](https://github.com/NVIDIA/gpu-admin-tools) |
 | `src/pci_dev.rs` | MIT — the generic PCI register access the port needed, which this crate did not have |
+| `src/platform/nvswitch.rs` | MIT: the NVSwitch device-ID lists of NVIDIA's [`open-gpu-kernel-modules`](https://github.com/NVIDIA/open-gpu-kernel-modules) (`src/common/nvswitch/kernel/nvswitch.c`) |
 | everything else | Apache-2.0 |
 
 Per-file SPDX headers are authoritative; `LICENSE` and `LICENSE-MIT` hold the

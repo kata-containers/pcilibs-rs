@@ -8,11 +8,13 @@
 
 #[cfg(feature = "std")]
 pub(crate) mod linux;
+mod nvswitch;
 #[cfg(feature = "std")]
 pub use linux::{
     discover, discover_gpus, discover_topology, discover_with_catalog, DetectedPlatform,
     GpuFunction, NetworkFunction, Topology,
 };
+pub use nvswitch::NvSwitchGeneration;
 
 use crate::catalog::Catalog;
 use crate::gpu::{Attachment, Family};
