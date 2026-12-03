@@ -35,9 +35,11 @@ pcilibs-rs = { git = "...", default-features = false, features = ["std"] }
 
 `platform::discover(&sysfs)` returns the PCI topology and its platform
 classification. PCIe-only GPUs report `Pcie(Family)` with no fabric; neither
-NVSwitch devices nor RDMA drivers are required. A ServiceVM can select the H100/H200-style driver/FM path from
-`FabricInterface::DirectNvSwitch`, or the Bx00/Rx00-style RDMA/NVLSM/FM path from
-`FabricInterface::ConnectX`, even without GPUs or four visible management PFs.
+NVSwitch devices nor RDMA drivers are required. A ServiceVM can select the
+direct-NVSwitch driver/FM path from `FabricInterface::DirectNvSwitch`, or the
+Bx00/Rx00-style RDMA/NVLSM/FM path from `FabricInterface::ConnectX`, even
+without GPUs or four visible management PFs. On a direct-NVSwitch node
+`topology.switch_generation()` separates A100 (LR10) from H100/H200 (LS10).
 
 When GPUs are visible, NVIDIA device and subsystem-device IDs distinguish SXM,
 PCIe and coherent attachment. The pure `platform::classify` function combines
@@ -233,7 +235,8 @@ fn inspect_hardware() -> std::io::Result<()> {
     let topology = nvlink::discover(&sysfs)?;
     println!("GPUs: {:?}", topology.gpus);
     println!("NVIDIA GPUs: {}", topology.gpus_by_vendor(Some(nvlink::NVIDIA)).count());
-    println!("Direct NVSwitches: {:?}", topology.switches);
+    println!("Direct NVSwitches: {:x?}", topology.switches);
+    println!("Their generation: {:?}", topology.switch_generation());
     println!("Management PFs: {:?}", topology.management_functions);
     println!("NVSwitch fabric: {:?}", topology.fabric().collect::<Vec<_>>());
 
@@ -267,9 +270,18 @@ The host side that passes the fabric through and the guest side that receives
 it take its membership from one place. `slot(bdf)` is the address without its
 function, which sibling functions share.
 
-H100/H200 switches are NVIDIA Other Bridge PCI functions. B200/B300 management
-ConnectX PFs are identified by the exact `SMDL=SW_MNG` field in PCI VPD, then
-associated with present Mellanox PFs sharing the same domain/bus/device.
+A100 and H100/H200 switches are NVIDIA Other Bridge PCI functions
+(`platform::is_nvswitch`). Each entry of `topology.switches` keeps the PCI
+device ID the scan read. That ID names the generation, LR10 on A100 and LS10 on
+H100/H200, by the device-ID lists of NVIDIA's kernel driver
+(`platform::NvSwitchGeneration`). `topology.switch_generation()` is the
+generation all direct switches share. It is `None` when there is no direct
+switch, when a device ID is in neither list, or when the switches are of
+different generations.
+
+B200/B300 management ConnectX PFs are identified by the exact `SMDL=SW_MNG`
+field in PCI VPD, then associated with present Mellanox PFs sharing the same
+domain/bus/device.
 VFs are excluded. Count the returned functions as PFs, not physical switches:
 only some PFs carry the marker, and firmware or VM assignment changes which
 functions are visible. VPD reads may require root.
@@ -310,13 +322,14 @@ cargo llvm-cov --all-features --workspace \
 
 ## License
 
-Apache-2.0, except for the in-band confidential computing code, which is MIT
-under NVIDIA's copyright:
+Apache-2.0, except for the in-band confidential computing code and the
+NVSwitch device-ID lists, which are MIT under NVIDIA's copyright:
 
 | Path | License |
 | --- | --- |
 | `src/cc/`, `src/gpu.rs`, `src/gpu/chips.rs`, `data/pci-devices.catalog` | MIT — a Rust port of the CC subset of NVIDIA's [`gpu-admin-tools`](https://github.com/NVIDIA/gpu-admin-tools) |
 | `src/pci_dev.rs` | MIT — the generic PCI register access the port needed, which this crate did not have |
+| `src/platform/nvswitch.rs` | MIT: the NVSwitch device-ID lists of NVIDIA's [`open-gpu-kernel-modules`](https://github.com/NVIDIA/open-gpu-kernel-modules) (`src/common/nvswitch/kernel/nvswitch.c`) |
 | everything else | Apache-2.0 |
 
 Per-file SPDX headers are authoritative; `LICENSE` and `LICENSE-MIT` hold the

@@ -26,6 +26,18 @@ pub(crate) fn context(err: std::io::Error, what: impl std::fmt::Display) -> std:
     std::io::Error::new(err.kind(), format!("{what}: {err}"))
 }
 
+/// A 16-bit PCI ID attribute: `vendor`, `device` or one of the subsystem pair.
+/// [`attr_hex`] returns 32 bits for the 24-bit `class`. A cast to `u16` would
+/// turn a wider value into the ID of another device.
+pub(crate) fn attr_id(dir: &Path, name: &str) -> std::io::Result<u16> {
+    u16::try_from(attr_hex(dir, name)?).map_err(|_| {
+        failed(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {name} exceeds 16 bits", dir.display()),
+        )
+    })
+}
+
 /// The PCI domain sysfs always spells out, and callers often omit.
 pub const PCI_DEV_DOMAIN: &str = "0000";
 

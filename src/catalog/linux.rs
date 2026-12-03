@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{Catalog, PciIdentity, Properties};
-use crate::{attr_hex, context, failed, normalize_bdf, Sysfs};
+use crate::{attr_hex, attr_id, context, normalize_bdf, Sysfs};
 use std::{fs, io};
 
 /// A PCI function and optional catalog metadata. Unknown vendors remain visible.
@@ -25,19 +25,11 @@ pub fn discover<'a>(sysfs: &Sysfs, catalog: Catalog<'a>) -> io::Result<Vec<Devic
             continue;
         };
         let path = root.join(&bdf);
-        let read_id = |name| {
-            u16::try_from(attr_hex(&path, name)?).map_err(|_| {
-                failed(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: {name} exceeds 16 bits", path.display()),
-                )
-            })
-        };
         let identity = PciIdentity::new(
-            read_id("vendor")?,
-            read_id("device")?,
-            read_id("subsystem_vendor")?,
-            read_id("subsystem_device")?,
+            attr_id(&path, "vendor")?,
+            attr_id(&path, "device")?,
+            attr_id(&path, "subsystem_vendor")?,
+            attr_id(&path, "subsystem_device")?,
         );
         devices.push(Device {
             bdf,
