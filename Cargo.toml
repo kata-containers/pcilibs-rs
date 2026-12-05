@@ -1,6 +1,6 @@
 [package]
 name = "pcilibs-rs"
-version = "0.1.0"
+version = "0.2.0"
 description = "PCI device enumeration and diagnostics for Linux container runtimes"
 keywords = ["kata", "container", "pci", "vfio"]
 authors = ["The Kata Containers community <kata-dev@lists.katacontainers.io>"]
