@@ -43,7 +43,7 @@ quote = { version = "1.0", default-features = false, optional = true }
 proc-macro2 = { version = "1.0", default-features = false, optional = true }
 
 [dev-dependencies]
-rstest = "0.28"
+rstest = "0.29"
 tempfile = "3.19.1"
 
 [[example]]
