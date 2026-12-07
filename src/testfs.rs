@@ -96,6 +96,13 @@ impl Fake {
         self.add_pci_device(&address, vendor, device, class, None);
     }
 
+    /// Makes `vf` an SR-IOV virtual function of `pf` with the `physfn` link
+    /// the kernel puts in a virtual function's directory. `vf` must have
+    /// been added. `pf` need not exist.
+    pub fn set_physfn(&self, vf: &str, pf: &str) {
+        std::os::unix::fs::symlink(self.device(pf), self.device(vf).join("physfn")).unwrap();
+    }
+
     /// Writes a configuration space whose extended capability list is
     /// `caps`, each `(id, registers after the header)` chained in order from
     /// 0x100 and padded to a dword, as the specification lays them out.  The
