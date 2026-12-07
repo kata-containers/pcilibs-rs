@@ -67,13 +67,11 @@ pub struct Config {
     path: PathBuf,
 }
 
-/// An ACS capability is kept as it was read.  The offset travels with the
-/// registers so that [`Config::set_acs_ctrl`] writes where the read found
-/// them instead of walking the list again.  The capability register comes
-/// along because what a port can do bounds what a caller may turn on.
+/// The ACS registers as one read returned them.  A caller turns on only a
+/// bit that `cap` has.  `ctrl` is the value at that read.
+/// [`Config::enable_acs`] reads the register again before it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Acs {
-    pub offset: u64,
     pub cap: u16,
     pub ctrl: u16,
 }
@@ -89,6 +87,15 @@ impl Acs {
     pub fn enabled(&self, bits: u16) -> bool {
         self.ctrl & bits == bits
     }
+}
+
+/// Whether [`Config::enable_acs`] wrote the control register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Enabled {
+    /// Every requested bit was on.  Nothing was written.
+    Already,
+    /// The register was written with the requested bits added.
+    Now,
 }
 
 /// An ATS capability is read and never written.  A device's firmware decides
@@ -228,22 +235,77 @@ impl Config {
     }
 
     pub fn acs(&self) -> io::Result<Option<Acs>> {
-        let Some(offset) = self.ext_capability(EXT_CAP_ACS)? else {
-            return Ok(None);
-        };
-
-        Ok(Some(Acs {
-            offset,
-            cap: self.read16(offset + ACS_CAP)?,
-            ctrl: self.read16(offset + ACS_CTRL)?,
-        }))
+        self.ext_capability(EXT_CAP_ACS)?
+            .map(|offset| self.acs_at(offset))
+            .transpose()
     }
 
-    /// The kernel reads this register back and ORs its own isolation bits
-    /// into it on every `pci_restore_state`, so a bit set here outlives a
-    /// reset of the port.
-    pub fn set_acs_ctrl(&self, acs: &Acs, ctrl: u16) -> io::Result<()> {
-        self.write16(acs.offset + ACS_CTRL, ctrl)
+    fn acs_at(&self, offset: u64) -> io::Result<Acs> {
+        Ok(Acs {
+            cap: self.read16(offset + ACS_CAP)?,
+            ctrl: self.read16(offset + ACS_CTRL)?,
+        })
+    }
+
+    /// Turns `bits` on in the ACS control register.  The call reads the
+    /// register and writes that value with `bits` added.  The write clears
+    /// none of the bits the call read.  With an IOMMU on, the kernel sets
+    /// Source Validation, Request Redirect, Completion Redirect and Upstream
+    /// Forwarding on every port that has them.
+    ///
+    /// The read and the write are two accesses.  A bit that the kernel or
+    /// another process sets between them is lost.  No lock of this process
+    /// excludes those writers.
+    ///
+    /// The call returns [`io::ErrorKind::InvalidInput`] for a bit above 6.
+    /// It returns [`io::ErrorKind::Unsupported`] for a function without the
+    /// capability.  It returns the same kind for a bit the capability lacks.
+    /// Nothing is written in these cases.  The port hardwires the control
+    /// bit of a function it lacks to zero.  It drops a write of such a bit
+    /// without an error.
+    ///
+    /// On every `pci_restore_state` the kernel reads this register from the
+    /// port and writes it back.  The kernel clears a bit in that write only
+    /// for a `pci=config_acs=` or `pci=disable_acs_redir=` parameter that
+    /// matches the port.  Otherwise a bit set here stays on while the port
+    /// keeps its registers.  A reset that clears the registers clears the
+    /// bit.  A port whose No_Soft_Reset bit is clear loses its registers on
+    /// the change from D3hot to D0.  Runtime power management makes that
+    /// change on an idle port without a reset request.
+    pub fn enable_acs(&self, bits: u16) -> io::Result<Enabled> {
+        if bits & !ACS_FUNCTIONS != 0 {
+            return Err(failed(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{}: {:#06x} names no ACS function",
+                    self.address,
+                    bits & !ACS_FUNCTIONS
+                ),
+            ));
+        }
+        let unsupported = |what: String| {
+            failed(
+                io::ErrorKind::Unsupported,
+                format!("{}: {what}", self.address),
+            )
+        };
+        let offset = self
+            .ext_capability(EXT_CAP_ACS)?
+            .ok_or_else(|| unsupported("no ACS capability".to_owned()))?;
+        let acs = self.acs_at(offset)?;
+        if !acs.supports(bits) {
+            return Err(unsupported(format!(
+                "ACS capability {:#06x} lacks {:#06x}",
+                acs.cap,
+                bits & !acs.cap
+            )));
+        }
+        if acs.enabled(bits) {
+            return Ok(Enabled::Already);
+        }
+
+        self.write16(offset + ACS_CTRL, acs.ctrl | bits)?;
+        Ok(Enabled::Now)
     }
 
     pub fn ats(&self) -> io::Result<Option<Ats>> {
@@ -352,7 +414,9 @@ pub fn endpoints(sysfs: &Sysfs, port: &str) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testfs::switch_path::{GPU_ID, KERNEL_ACS_CTRL, NIC, PORT_ACS_CAP, ROOT_PORT};
+    use crate::testfs::switch_path::{
+        DOWNSTREAM_PORTS, GPU_ID, KERNEL_ACS_CTRL, NIC, PORT_ACS_CAP, ROOT_PORT, UPSTREAM_PORTS,
+    };
     use crate::testfs::{self, Fake};
     use rstest::{fixture, rstest};
 
@@ -460,26 +524,176 @@ mod tests {
         let config = Config::open(&switch.sysfs, "16:00.0").unwrap();
 
         assert_eq!(config.address(), "0000:16:00.0");
+        assert_eq!(
+            config.ext_capability(EXT_CAP_ACS).unwrap(),
+            Some(0x108),
+            "after one 8-byte capability"
+        );
         let acs = config.acs().unwrap().unwrap();
-        assert_eq!(acs.offset, 0x108, "after one 8-byte capability");
         assert!(acs.supports(ACS_DIRECT_TRANSLATED));
         assert!(acs.enabled(KERNEL_ACS_CTRL));
         assert!(!acs.enabled(ACS_DIRECT_TRANSLATED));
     }
 
-    #[rstest]
-    fn set_acs_ctrl_writes_the_control_register_only(switch: Fake) {
-        let config = Config::open(&switch.sysfs, "0000:16:00.0").unwrap();
-        let acs = config.acs().unwrap().unwrap();
+    fn acs_ctrl(switch: &Fake, port: &str) -> u16 {
+        let config = Config::open(&switch.sysfs, port).unwrap();
+        config.acs().unwrap().unwrap().ctrl
+    }
 
-        config
-            .set_acs_ctrl(&acs, acs.ctrl | ACS_DIRECT_TRANSLATED)
+    #[rstest]
+    fn enable_acs_adds_the_bit_and_keeps_the_kernels(switch: Fake) {
+        let [port, other, _] = DOWNSTREAM_PORTS;
+        let config = Config::open(&switch.sysfs, port).unwrap();
+        let before = config.acs().unwrap().unwrap();
+
+        let outcome = config.enable_acs(ACS_DIRECT_TRANSLATED).unwrap();
+
+        assert_eq!(outcome, Enabled::Now);
+        let after = config.acs().unwrap().unwrap();
+        assert_eq!(after.cap, before.cap);
+        assert_eq!(after.ctrl, KERNEL_ACS_CTRL | ACS_DIRECT_TRANSLATED);
+        assert_eq!(acs_ctrl(&switch, other), KERNEL_ACS_CTRL);
+    }
+
+    /// Source Validation is on in the fixture.  Direct Translated P2P is off.
+    #[rstest]
+    fn enable_acs_turns_on_the_bits_that_are_off_when_others_are_on(switch: Fake) {
+        let port = DOWNSTREAM_PORTS[0];
+        let config = Config::open(&switch.sysfs, port).unwrap();
+
+        let outcome = config
+            .enable_acs(ACS_SOURCE_VALIDATION | ACS_DIRECT_TRANSLATED)
             .unwrap();
 
-        let after = config.acs().unwrap().unwrap();
-        assert_eq!(after.cap, acs.cap);
-        assert_eq!(after.ctrl, KERNEL_ACS_CTRL | ACS_DIRECT_TRANSLATED);
-        assert!(after.enabled(ACS_DIRECT_TRANSLATED));
+        assert_eq!(outcome, Enabled::Now);
+        assert_eq!(
+            acs_ctrl(&switch, port),
+            KERNEL_ACS_CTRL | ACS_DIRECT_TRANSLATED
+        );
+    }
+
+    /// A write of the value the register holds leaves the bytes equal.  The
+    /// modification time of the file shows it.
+    #[rstest]
+    fn enable_acs_writes_nothing_when_the_bits_are_on(switch: Fake) {
+        let port = DOWNSTREAM_PORTS[0];
+        let config = Config::open(&switch.sysfs, port).unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(switch.device(port).join("config"))
+            .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+
+        let outcome = config.enable_acs(KERNEL_ACS_CTRL).unwrap();
+
+        assert_eq!(outcome, Enabled::Already);
+        assert_eq!(acs_ctrl(&switch, port), KERNEL_ACS_CTRL);
+        let modified = file.metadata().unwrap().modified().unwrap();
+        assert_eq!(modified, std::time::UNIX_EPOCH);
+    }
+
+    /// The call reads the register itself.  A value the caller read earlier
+    /// is older than a bit the kernel set since.
+    #[rstest]
+    fn enable_acs_keeps_a_bit_set_after_the_callers_last_read(switch: Fake) {
+        let port = DOWNSTREAM_PORTS[0];
+        let config = Config::open(&switch.sysfs, port).unwrap();
+        let stale = config.acs().unwrap().unwrap();
+        let since = KERNEL_ACS_CTRL | ACS_TRANSLATION_BLOCKING;
+        switch.set_acs(port, PORT_ACS_CAP, since);
+        assert_eq!(stale.ctrl, KERNEL_ACS_CTRL);
+
+        config.enable_acs(ACS_DIRECT_TRANSLATED).unwrap();
+
+        assert_eq!(acs_ctrl(&switch, port), since | ACS_DIRECT_TRANSLATED);
+    }
+
+    /// The port drops a write of a control bit it does not implement.  The
+    /// refusal is the only report a caller gets.  The error text has the
+    /// capability register as the port returned it.  Its vector size is 3.
+    #[rstest]
+    fn enable_acs_refuses_a_function_the_capability_lacks(switch: Fake) {
+        let port = DOWNSTREAM_PORTS[0];
+        let cap = (PORT_ACS_CAP & !ACS_DIRECT_TRANSLATED) | 3 << 8;
+        switch.set_acs(port, cap, KERNEL_ACS_CTRL);
+        let config = Config::open(&switch.sysfs, port).unwrap();
+
+        let err = config
+            .enable_acs(ACS_DIRECT_TRANSLATED | ACS_EGRESS_CONTROL)
+            .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            err.to_string(),
+            "0000:16:00.0: ACS capability 0x033f lacks 0x0040"
+        );
+        assert_eq!(acs_ctrl(&switch, port), KERNEL_ACS_CTRL);
+    }
+
+    /// A vector size of one sets capability bit 8.  Bit 8 names no ACS
+    /// function.  The call refuses the argument on a port whose capability
+    /// register has the bit.
+    #[rstest]
+    fn enable_acs_refuses_a_bit_that_names_no_function(switch: Fake) {
+        let port = DOWNSTREAM_PORTS[0];
+        switch.set_acs(port, PORT_ACS_CAP | 1 << 8, KERNEL_ACS_CTRL);
+        let config = Config::open(&switch.sysfs, port).unwrap();
+
+        let err = config
+            .enable_acs(ACS_DIRECT_TRANSLATED | 1 << 8)
+            .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            "0000:16:00.0: 0x0100 names no ACS function"
+        );
+        assert_eq!(acs_ctrl(&switch, port), KERNEL_ACS_CTRL);
+    }
+
+    #[rstest]
+    fn enable_acs_refuses_a_function_without_the_capability(switch: Fake) {
+        let config = Config::open(&switch.sysfs, UPSTREAM_PORTS[0]).unwrap();
+
+        let err = config.enable_acs(ACS_DIRECT_TRANSLATED).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(err.to_string(), "0000:15:00.0: no ACS capability");
+    }
+
+    #[rstest]
+    fn enable_acs_returns_the_error_of_a_write_that_fails(switch: Fake) {
+        let port = DOWNSTREAM_PORTS[0];
+        let config = Config::open(&switch.sysfs, port).unwrap();
+        let path = switch.device(port).join("config");
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return; // root ignores the mode bits
+        }
+
+        let err = config.enable_acs(ACS_DIRECT_TRANSLATED).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(acs_ctrl(&switch, port), KERNEL_ACS_CTRL);
+    }
+
+    /// Control bits 7 to 12 are the ACS Enhanced Capability controls.  The
+    /// write keeps them as the register holds them.
+    #[rstest]
+    fn enable_acs_keeps_the_control_bits_above_6(switch: Fake) {
+        const ENHANCED: u16 = 1 << 7 | 1 << 8 | 1 << 12;
+        let port = DOWNSTREAM_PORTS[0];
+        switch.set_acs(port, PORT_ACS_CAP | 1 << 7, KERNEL_ACS_CTRL | ENHANCED);
+        let config = Config::open(&switch.sysfs, port).unwrap();
+
+        config.enable_acs(ACS_DIRECT_TRANSLATED).unwrap();
+
+        assert_eq!(
+            acs_ctrl(&switch, port),
+            KERNEL_ACS_CTRL | ENHANCED | ACS_DIRECT_TRANSLATED
+        );
     }
 
     /// The mask ends at bit 6.  Capability bit 7 and the vector size in bits
@@ -487,7 +701,6 @@ mod tests {
     #[rstest]
     fn a_capability_bit_above_6_is_not_a_supported_function() {
         let acs = Acs {
-            offset: 0x100,
             cap: 0xffff,
             ctrl: 0,
         };

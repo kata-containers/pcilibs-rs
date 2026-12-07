@@ -192,10 +192,8 @@ fn direct_p2p(gpu: &str) -> std::io::Result<()> {
     // it leaves alone.
     for port in pcie::switch_ports(&sysfs, gpu)? {
         let config = Config::open(&sysfs, &port)?;
-        if let Some(acs) = config.acs()? {
-            if acs.supports(ACS_DIRECT_TRANSLATED) && !acs.enabled(ACS_DIRECT_TRANSLATED) {
-                config.set_acs_ctrl(&acs, acs.ctrl | ACS_DIRECT_TRANSLATED)?;
-            }
+        if config.acs()?.is_some_and(|acs| acs.supports(ACS_DIRECT_TRANSLATED)) {
+            config.enable_acs(ACS_DIRECT_TRANSLATED)?;
         }
         for endpoint in pcie::endpoints(&sysfs, &port)? {
             // `None` until the NIC's firmware exposes ATS.
