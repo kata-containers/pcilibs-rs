@@ -14,13 +14,12 @@
 //! are read and written here through the function's `config` file.  A
 //! write, and any read past the first 64 bytes, needs root.
 
-use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
-use crate::{attr_hex, context, failed, normalize_bdf, Sysfs};
+use crate::{attr_hex, attr_id, context, failed, normalize_bdf, Sysfs};
 
 /// The extended capability IDs come from section 7.6.2 of the PCI Express
 /// base specification.
@@ -370,13 +369,34 @@ pub fn is_bridge(sysfs: &Sysfs, address: &str) -> bool {
         .is_some_and(|class| class >> 8 == CLASS_PCI_BRIDGE)
 }
 
-/// Returns the ACS-capable downstream ports of every switch between a
-/// function and the root.  Those ports are where a peer-to-peer request to
-/// or from the function enters and leaves each switch, and so where Direct
-/// Translated P2P decides whether it crosses the switch or climbs to the
-/// root complex.  Root ports are not switch ports and are left out.  Reading
-/// ACS needs root.
-pub fn switch_ports(sysfs: &Sysfs, address: &str) -> io::Result<Vec<String>> {
+/// A switch port with ACS, as [`switch_ports`] read it.  The port is a
+/// downstream port, or an upstream port that is a function of a
+/// multi-function device.
+///
+/// Two downstream ports of one switch can have the same vendor and device
+/// ID.  A match on one port needs the address too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchPort {
+    /// The address as [`normalize_bdf`] spells it.
+    pub address: String,
+    pub vendor: u16,
+    pub device: u16,
+    /// The ACS registers at the time of the walk.  The capability register is
+    /// read-only.  The kernel writes the control register again on every
+    /// `pci_restore_state`.  A caller that checks it later reads it again
+    /// with [`Config::acs`].
+    pub acs: Acs,
+}
+
+/// Returns the ACS-capable ports of every switch between a function and the
+/// root.  A peer-to-peer request to or from the function enters and leaves
+/// each switch at those ports.  A port with Direct Translated P2P on routes
+/// a translated request to the peer port of its switch.  A port with the bit
+/// off and Request Redirect on redirects the request upstream towards the
+/// root complex.  A root port is not a switch port.  It is left out.  The
+/// ports are sorted by address.  The call fails when the `vendor` or `device`
+/// attribute of an ACS-capable port cannot be read.  Reading ACS needs root.
+pub fn switch_ports(sysfs: &Sysfs, address: &str) -> io::Result<Vec<SwitchPort>> {
     let mut current = normalize_bdf(address).ok_or_else(|| {
         failed(
             io::ErrorKind::InvalidInput,
@@ -384,22 +404,37 @@ pub fn switch_ports(sysfs: &Sysfs, address: &str) -> io::Result<Vec<String>> {
         )
     })?;
 
-    let mut ports = BTreeSet::new();
+    let mut ports = Vec::new();
     while let Some(up) = parent(sysfs, &current)? {
-        // The bridges below a bridge are switch ports.  ACS keeps the
-        // downstream ones.  The PCIe specification defines the capability for
-        // Root Ports, Switch Downstream Ports and multi-function devices, so
-        // a nested switch's upstream port reads none and drops out, as
-        // 18:00.0 does on the DGX between 16:01.0 and 19:00.0.
+        // The bridges below a bridge are switch ports.  The walk keeps the
+        // ones with ACS.  It does not read the port type.  The PCI Express
+        // base specification defines ACS for a Switch Downstream Port in
+        // section 6.12.1.1.  It defines ACS for a Switch Upstream Port that
+        // is a function of a multi-function device in section 6.12.1.2.  It
+        // defines none for a single-function Switch Upstream Port in section
+        // 6.12.1.3.
         for sibling in children(sysfs, &up)? {
-            if is_bridge(sysfs, &sibling) && Config::open(sysfs, &sibling)?.acs()?.is_some() {
-                ports.insert(sibling);
+            if !is_bridge(sysfs, &sibling) {
+                continue;
             }
+            let Some(acs) = Config::open(sysfs, &sibling)?.acs()? else {
+                continue;
+            };
+            let dir = sysfs.devices().join(&sibling);
+            ports.push(SwitchPort {
+                vendor: attr_id(&dir, "vendor")?,
+                device: attr_id(&dir, "device")?,
+                address: sibling,
+                acs,
+            });
         }
         current = up;
     }
+    // Each iteration lists the children of a different bridge.  A function
+    // has one parent.  No port is pushed twice.
+    ports.sort_by(|a, b| a.address.cmp(&b.address));
 
-    Ok(ports.into_iter().collect())
+    Ok(ports)
 }
 
 /// Returns what hangs off a port that is not a further switch.  Those are
@@ -415,7 +450,8 @@ pub fn endpoints(sysfs: &Sysfs, port: &str) -> io::Result<Vec<String>> {
 mod tests {
     use super::*;
     use crate::testfs::switch_path::{
-        DOWNSTREAM_PORTS, GPU_ID, KERNEL_ACS_CTRL, NIC, PORT_ACS_CAP, ROOT_PORT, UPSTREAM_PORTS,
+        DOWNSTREAM_PORTS, GPU, GPU_ID, KERNEL_ACS_CTRL, NIC, PORT_ACS_CAP, PORT_ID, ROOT_PORT,
+        UPSTREAM_PORTS,
     };
     use crate::testfs::{self, Fake};
     use rstest::{fixture, rstest};
@@ -462,14 +498,90 @@ mod tests {
     /// The NIC's port is on the GPU's path too, since a request between
     /// them enters the switch there.  The second switch is the GPU's alone.
     #[rstest]
-    #[case::gpu("0000:1a:00.0", &["0000:16:00.0", "0000:16:01.0", "0000:19:00.0"])]
-    #[case::nic("0000:17:00.0", &["0000:16:00.0", "0000:16:01.0"])]
+    #[case::gpu(GPU, &DOWNSTREAM_PORTS)]
+    #[case::nic(NIC, &DOWNSTREAM_PORTS[..2])]
     fn the_switch_ports_are_the_acs_capable_downstream_ports_on_the_path(
         switch: Fake,
         #[case] address: &str,
         #[case] expected: &[&str],
     ) {
+        let (vendor, device, _) = PORT_ID;
+        let expected: Vec<SwitchPort> = expected
+            .iter()
+            .map(|address| SwitchPort {
+                address: address.to_string(),
+                vendor,
+                device,
+                acs: Acs {
+                    cap: PORT_ACS_CAP,
+                    ctrl: KERNEL_ACS_CTRL,
+                },
+            })
+            .collect();
+
         assert_eq!(switch_ports(&switch.sysfs, address).unwrap(), expected);
+    }
+
+    /// A caller tests each port for an ACS function from the registers the
+    /// walk read.
+    #[rstest]
+    fn a_port_is_returned_with_its_own_registers(switch: Fake) {
+        let without_direct_translated = PORT_ACS_CAP & !ACS_DIRECT_TRANSLATED;
+        switch.set_acs(
+            DOWNSTREAM_PORTS[1],
+            without_direct_translated,
+            KERNEL_ACS_CTRL,
+        );
+
+        let ports = switch_ports(&switch.sysfs, GPU).unwrap();
+
+        let capable: Vec<bool> = ports
+            .iter()
+            .map(|port| port.acs.supports(ACS_DIRECT_TRANSLATED))
+            .collect();
+        assert_eq!(capable, [true, false, true]);
+    }
+
+    /// The IDs are part of what the walk returns.  `SwitchPort` has no value
+    /// for an ID that was not read.
+    #[rstest]
+    #[case::vendor("vendor")]
+    #[case::device("device")]
+    fn a_port_whose_id_cannot_be_read_fails_the_walk(switch: Fake, #[case] id: &str) {
+        std::fs::remove_file(switch.device(DOWNSTREAM_PORTS[0]).join(id)).unwrap();
+
+        let err = switch_ports(&switch.sysfs, GPU).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let file = format!("0000:16:00.0/{id}");
+        assert!(err.to_string().contains(&file), "{err}");
+    }
+
+    /// The walk selects by ACS.  It does not read the port type.
+    #[rstest]
+    #[case::below_the_root_port(UPSTREAM_PORTS[0])]
+    #[case::below_a_downstream_port(UPSTREAM_PORTS[1])]
+    fn an_upstream_port_with_acs_is_returned_too(switch: Fake, #[case] upstream: &str) {
+        switch.set_acs(upstream, PORT_ACS_CAP, KERNEL_ACS_CTRL);
+
+        let ports = switch_ports(&switch.sysfs, GPU).unwrap();
+
+        let addresses: Vec<&str> = ports.iter().map(|port| port.address.as_str()).collect();
+        let mut expected = DOWNSTREAM_PORTS.to_vec();
+        expected.push(upstream);
+        expected.sort();
+        assert_eq!(addresses, expected);
+    }
+
+    /// A bridge the walk cannot read is not skipped as a bridge without ACS.
+    #[rstest]
+    fn a_bridge_without_a_config_file_fails_the_walk(switch: Fake) {
+        std::fs::remove_file(switch.device(UPSTREAM_PORTS[1]).join("config")).unwrap();
+
+        let err = switch_ports(&switch.sysfs, GPU).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains(UPSTREAM_PORTS[1]), "{err}");
     }
 
     /// The root port has ACS.  Its position keeps it out of the list.

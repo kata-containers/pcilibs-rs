@@ -187,15 +187,15 @@ use pcilibs_rs::Sysfs;
 
 fn direct_p2p(gpu: &str) -> std::io::Result<()> {
     let sysfs = Sysfs::default();
-    // The ACS-capable downstream ports of every switch between the GPU and
-    // the root; the IOMMU-isolating bits are the kernel's, this adds the one
-    // it leaves alone.
+    // The ACS-capable ports of every switch between the GPU and the root.
+    // Each has its IDs and the ACS registers the walk read. The kernel
+    // enables the IOMMU-isolating bits. It does not enable Direct
+    // Translated P2P.
     for port in pcie::switch_ports(&sysfs, gpu)? {
-        let config = Config::open(&sysfs, &port)?;
-        if config.acs()?.is_some_and(|acs| acs.supports(ACS_DIRECT_TRANSLATED)) {
-            config.enable_acs(ACS_DIRECT_TRANSLATED)?;
+        if port.acs.supports(ACS_DIRECT_TRANSLATED) {
+            Config::open(&sysfs, &port.address)?.enable_acs(ACS_DIRECT_TRANSLATED)?;
         }
-        for endpoint in pcie::endpoints(&sysfs, &port)? {
+        for endpoint in pcie::endpoints(&sysfs, &port.address)? {
             // `None` until the NIC's firmware exposes ATS.
             let _ats = Config::open(&sysfs, &endpoint)?.ats()?;
         }
