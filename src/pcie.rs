@@ -43,6 +43,11 @@ pub const ACS_COMPLETION_REDIRECT: u16 = 1 << 3;
 pub const ACS_UPSTREAM_FORWARDING: u16 = 1 << 4;
 pub const ACS_EGRESS_CONTROL: u16 = 1 << 5;
 pub const ACS_DIRECT_TRANSLATED: u16 = 1 << 6;
+/// Capability bits 0 to 6 name the seven ACS functions above.  Each has its
+/// enable bit at the same position of the control register.  Capability bit 7
+/// is ACS Enhanced Capability.  It covers the controls in control bits 7 to
+/// 12.  Capability bits 15:8 hold the Egress Control Vector Size.
+const ACS_FUNCTIONS: u16 = 0x007f;
 
 /// The ATS control register sits at this offset from the capability, per
 /// section 10.5.1.3.
@@ -74,8 +79,11 @@ pub struct Acs {
 }
 
 impl Acs {
+    /// Whether the function implements every ACS function in `bits`.
+    /// `supports` returns `false` for a `bits` value with a bit above 6.
+    /// Such a bit names no ACS function.
     pub fn supports(&self, bits: u16) -> bool {
-        self.cap & bits == bits
+        self.cap & ACS_FUNCTIONS & bits == bits
     }
 
     pub fn enabled(&self, bits: u16) -> bool {
@@ -344,7 +352,7 @@ pub fn endpoints(sysfs: &Sysfs, port: &str) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testfs::switch_path::{GPU_ID, KERNEL_ACS_CTRL, NIC, ROOT_PORT};
+    use crate::testfs::switch_path::{GPU_ID, KERNEL_ACS_CTRL, NIC, PORT_ACS_CAP, ROOT_PORT};
     use crate::testfs::{self, Fake};
     use rstest::{fixture, rstest};
 
@@ -472,6 +480,23 @@ mod tests {
         assert_eq!(after.cap, acs.cap);
         assert_eq!(after.ctrl, KERNEL_ACS_CTRL | ACS_DIRECT_TRANSLATED);
         assert!(after.enabled(ACS_DIRECT_TRANSLATED));
+    }
+
+    /// The mask ends at bit 6.  Capability bit 7 and the vector size in bits
+    /// 15:8 name no ACS function.
+    #[rstest]
+    fn a_capability_bit_above_6_is_not_a_supported_function() {
+        let acs = Acs {
+            offset: 0x100,
+            cap: 0xffff,
+            ctrl: 0,
+        };
+
+        assert!(acs.supports(PORT_ACS_CAP));
+        for bit in 7..16 {
+            assert!(!acs.supports(1 << bit), "bit {bit}");
+            assert!(!acs.supports(ACS_DIRECT_TRANSLATED | 1 << bit), "bit {bit}");
+        }
     }
 
     #[rstest]
