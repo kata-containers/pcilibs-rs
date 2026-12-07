@@ -344,77 +344,23 @@ pub fn endpoints(sysfs: &Sysfs, port: &str) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testfs::switch_path::{GPU_ID, KERNEL_ACS_CTRL, NIC, ROOT_PORT};
     use crate::testfs::{self, Fake};
     use rstest::{fixture, rstest};
 
-    const BRIDGE: (u16, u16, u32) = (0x15b3, 0x197c, 0x060400);
-    const GPU: (u16, u16, u32) = (0x10de, 0x303f, 0x030200);
-    const NIC: (u16, u16, u32) = (0x15b3, 0x1025, 0x020000);
-
-    /// A switch port advertises every isolation bit and Direct Translated
-    /// P2P.
-    const PORT_CAP: u16 = 0x7f;
-    /// The kernel enables these bits on such a port at enumeration.
-    const KERNEL_CTRL: u16 = ACS_SOURCE_VALIDATION
-        | ACS_REQUEST_REDIRECT
-        | ACS_COMPLETION_REDIRECT
-        | ACS_UPSTREAM_FORWARDING;
-
-    fn acs_body(cap: u16, ctrl: u16) -> Vec<u8> {
-        let mut body = cap.to_le_bytes().to_vec();
-        body.extend(ctrl.to_le_bytes());
-        body
-    }
-
-    fn add(fake: &Fake, parent: Option<&str>, address: &str, identity: (u16, u16, u32)) {
-        let (vendor, device, class) = identity;
-        match parent {
-            Some(parent) => fake.add_pci_device_under(parent, address, vendor, device, class),
-            None => fake.add_pci_device(address, vendor, device, class, None),
-        }
-    }
-
-    /// The DGX layout has a root port, a switch whose two downstream ports
-    /// carry a NIC and a second switch, and a GPU below that one.  Only the
-    /// downstream ports have ACS.
-    ///
-    /// ```text
-    /// 14:02.0 (root port)
-    /// └── 15:00.0 (upstream)
-    ///     ├── 16:00.0 (downstream, ACS) ── 17:00.0 NIC
-    ///     └── 16:01.0 (downstream, ACS) ── 18:00.0 (upstream)
-    ///                                      └── 19:00.0 (downstream, ACS) ── 1a:00.0 GPU
-    /// ```
+    /// The tree of [`testfs::switch_path`].
     #[fixture]
     fn switch() -> Fake {
         let fake = testfs::fake();
-        add(&fake, None, "0000:14:02.0", BRIDGE);
-        add(&fake, Some("0000:14:02.0"), "0000:15:00.0", BRIDGE);
-        add(&fake, Some("0000:15:00.0"), "0000:16:00.0", BRIDGE);
-        add(&fake, Some("0000:15:00.0"), "0000:16:01.0", BRIDGE);
-        add(&fake, Some("0000:16:00.0"), "0000:17:00.0", NIC);
-        add(&fake, Some("0000:16:01.0"), "0000:18:00.0", BRIDGE);
-        add(&fake, Some("0000:18:00.0"), "0000:19:00.0", BRIDGE);
-        add(&fake, Some("0000:19:00.0"), "0000:1a:00.0", GPU);
-        // Root and upstream ports have a configuration space too, just no ACS.
-        for port in ["0000:14:02.0", "0000:15:00.0", "0000:18:00.0"] {
-            fake.set_ext_capabilities(port, &[]);
-        }
-        for port in ["0000:16:00.0", "0000:16:01.0", "0000:19:00.0"] {
-            fake.set_ext_capabilities(
-                port,
-                &[
-                    (0x0001, &[0u8; 4]),
-                    (EXT_CAP_ACS, &acs_body(PORT_CAP, KERNEL_CTRL)),
-                ],
-            );
-        }
+        fake.add_switch_path();
         fake
     }
 
     #[rstest]
     #[case::endpoint("0000:1a:00.0", Some("0000:19:00.0"))]
     #[case::downstream_port("0000:16:00.0", Some("0000:15:00.0"))]
+    #[case::second_upstream_port("0000:18:00.0", Some("0000:16:01.0"))]
+    #[case::port_above_the_gpu("0000:19:00.0", Some("0000:18:00.0"))]
     #[case::root_port("0000:14:02.0", None)]
     fn a_functions_parent_is_the_bridge_it_hangs_off(
         switch: Fake,
@@ -454,16 +400,18 @@ mod tests {
         assert_eq!(switch_ports(&switch.sysfs, address).unwrap(), expected);
     }
 
+    /// The root port has ACS.  Its position keeps it out of the list.
     #[rstest]
     fn a_function_on_a_root_port_has_no_switch_ports(switch: Fake) {
-        add(&switch, Some("0000:14:02.0"), "0000:1b:00.0", GPU);
+        let root = Config::open(&switch.sysfs, ROOT_PORT).unwrap();
+        assert!(root.acs().unwrap().is_some());
+        let (vendor, device, class) = GPU_ID;
+        switch.add_pci_device_under(ROOT_PORT, "0000:1b:00.0", vendor, device, class);
 
         assert!(switch_ports(&switch.sysfs, "0000:1b:00.0")
             .unwrap()
             .is_empty());
-        assert!(switch_ports(&switch.sysfs, "0000:14:02.0")
-            .unwrap()
-            .is_empty());
+        assert!(switch_ports(&switch.sysfs, ROOT_PORT).unwrap().is_empty());
     }
 
     #[rstest]
@@ -507,7 +455,7 @@ mod tests {
         let acs = config.acs().unwrap().unwrap();
         assert_eq!(acs.offset, 0x108, "after one 8-byte capability");
         assert!(acs.supports(ACS_DIRECT_TRANSLATED));
-        assert!(acs.enabled(KERNEL_CTRL));
+        assert!(acs.enabled(KERNEL_ACS_CTRL));
         assert!(!acs.enabled(ACS_DIRECT_TRANSLATED));
     }
 
@@ -522,7 +470,7 @@ mod tests {
 
         let after = config.acs().unwrap().unwrap();
         assert_eq!(after.cap, acs.cap);
-        assert_eq!(after.ctrl, KERNEL_CTRL | ACS_DIRECT_TRANSLATED);
+        assert_eq!(after.ctrl, KERNEL_ACS_CTRL | ACS_DIRECT_TRANSLATED);
         assert!(after.enabled(ACS_DIRECT_TRANSLATED));
     }
 
@@ -530,10 +478,7 @@ mod tests {
     #[case::exposed_and_enabled(ATS_ENABLE, true)]
     #[case::exposed_and_off(0, false)]
     fn ats_is_read_from_the_capability(switch: Fake, #[case] ctrl: u16, #[case] enabled: bool) {
-        switch.set_ext_capabilities(
-            "0000:17:00.0",
-            &[(EXT_CAP_ATS, &[0, 0, ctrl as u8, (ctrl >> 8) as u8])],
-        );
+        switch.set_ats(NIC, ctrl);
 
         let ats = Config::open(&switch.sysfs, "0000:17:00.0")
             .unwrap()
@@ -551,7 +496,6 @@ mod tests {
         let port = Config::open(&switch.sysfs, "0000:16:00.0").unwrap();
         assert!(port.ats().unwrap().is_none());
 
-        switch.set_ext_capabilities("0000:17:00.0", &[]);
         let nic = Config::open(&switch.sysfs, "0000:17:00.0").unwrap();
         assert!(nic.ats().unwrap().is_none());
         assert!(nic.acs().unwrap().is_none());
@@ -634,7 +578,8 @@ mod tests {
         );
         // This function is added without its config file, as one sysfs only
         // half shows would be.
-        add(&switch, None, "0000:1c:00.0", GPU);
+        let (vendor, device, class) = GPU_ID;
+        switch.add_pci_device("0000:1c:00.0", vendor, device, class, None);
         assert_eq!(
             Config::open(&switch.sysfs, "0000:1c:00.0")
                 .unwrap_err()
