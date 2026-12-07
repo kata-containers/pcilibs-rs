@@ -38,6 +38,21 @@ pub(crate) fn attr_id(dir: &Path, name: &str) -> std::io::Result<u16> {
     })
 }
 
+/// Whether the function in sysfs directory `dir` is an SR-IOV virtual
+/// function. The kernel gives a virtual function a `physfn` link to its
+/// physical function. A link that cannot be read is an error. A missing
+/// `dir` is an error. Only a link missing from an existing `dir` is `false`.
+pub fn is_virtual_function(dir: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(dir.join("physfn")) {
+        Ok(_) => Ok(true),
+        // ENOENT does not say which path component is missing.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => fs::metadata(dir)
+            .map(|_| false)
+            .map_err(|err| context(err, dir.display())),
+        Err(err) => Err(context(err, dir.display())),
+    }
+}
+
 /// The PCI domain sysfs always spells out, and callers often omit.
 pub const PCI_DEV_DOMAIN: &str = "0000";
 
@@ -188,6 +203,67 @@ mod tests {
     #[case::unpadded("9:1:0.0", "0009:01:00.0")]
     fn normalize_bdf_canonicalises_an_address(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(normalize_bdf(input).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_virtual_function_is_known_by_its_physfn_link() {
+        let fake = testfs::fake();
+        fake.add_connectx("0000:05:00.0", false);
+        fake.add_connectx("0000:05:00.2", false);
+        fake.set_physfn("0000:05:00.2", "0000:05:00.0");
+
+        assert!(is_virtual_function(&fake.device("0000:05:00.2")).unwrap());
+        assert!(!is_virtual_function(&fake.device("0000:05:00.0")).unwrap());
+    }
+
+    /// The link is what marks the function. Its target is not followed.
+    #[test]
+    fn a_physfn_link_with_no_target_is_still_a_virtual_function() {
+        let fake = testfs::fake();
+        fake.add_connectx("0000:05:00.2", false);
+        fake.set_physfn("0000:05:00.2", "0000:05:00.0");
+
+        assert!(is_virtual_function(&fake.device("0000:05:00.2")).unwrap());
+    }
+
+    /// `bus/pci/devices/<address>` is a link. A link with no target must not
+    /// read as a physical function.
+    #[test]
+    fn a_dangling_device_link_is_an_error() {
+        let fake = testfs::fake();
+        let gone = fake.device("0000:05:00.0");
+        std::fs::create_dir_all(gone.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(fake.root().join("removed"), &gone).unwrap();
+
+        let err = is_virtual_function(&gone).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// A function that is not there must not read as a physical function.
+    #[test]
+    fn a_missing_function_is_an_error() {
+        let fake = testfs::fake();
+
+        let err = is_virtual_function(&fake.device("0000:05:00.0")).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("0000:05:00.0"), "{err}");
+    }
+
+    /// A regular file is passed as the function directory. The `physfn` lookup
+    /// fails with ENOTDIR. A lookup error other than ENOENT must not read as a
+    /// physical function.
+    #[test]
+    fn a_function_path_that_is_a_file_is_an_error() {
+        let fake = testfs::fake();
+        fake.add_connectx("0000:05:00.0", false);
+        let not_a_directory = fake.device("0000:05:00.0").join("vendor");
+
+        let err = is_virtual_function(&not_a_directory).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
+        assert!(err.to_string().contains("0000:05:00.0/vendor"), "{err}");
     }
 
     #[rstest::rstest]

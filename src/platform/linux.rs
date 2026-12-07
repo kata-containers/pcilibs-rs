@@ -201,7 +201,7 @@ pub fn discover_topology(sysfs: &Sysfs) -> io::Result<Topology> {
         .collect();
     let network_functions = functions
         .iter()
-        .filter(|function| function.class >> 16 == 0x02)
+        .filter(|function| super::is_network_class(function.class))
         .map(|function| NetworkFunction {
             bdf: function.bdf.clone(),
             vendor: function.vendor,

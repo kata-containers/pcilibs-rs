@@ -32,6 +32,18 @@ pub const fn is_gpu_class(class: u32) -> bool {
     matches!(class >> 8, CLASS_VGA_CONTROLLER | CLASS_3D_CONTROLLER)
 }
 
+/// PCI base class 0x02, network controller. The `CLASS_*` constants above
+/// hold base class and subclass. Those compare with `class >> 8`. This one
+/// compares with `class >> 16`. It is private to keep it out of a
+/// `class >> 8` comparison.
+const BASE_CLASS_NETWORK: u32 = 0x02;
+
+/// A network controller of any subclass, Ethernet or InfiniBand. `class` is
+/// the 24-bit class code of the sysfs `class` attribute.
+pub const fn is_network_class(class: u32) -> bool {
+    class >> 16 == BASE_CLASS_NETWORK
+}
+
 pub const fn is_nvidia_gpu(vendor: u32, class: u32) -> bool {
     vendor == self::vendor::NVIDIA && is_gpu_class(class)
 }
@@ -214,6 +226,22 @@ mod tests {
                 "{vendor:#x} {class:#08x}"
             );
         }
+    }
+
+    #[test]
+    fn a_network_controller_is_known_by_its_base_class() {
+        const ETHERNET: u32 = 0x020000;
+        const INFINIBAND: u32 = 0x020700;
+        const NVME: u32 = 0x010802;
+        const PCI_BRIDGE: u32 = 0x060400;
+        // The subclass byte 0x02 equals the network base class.
+        const GPU_3D: u32 = CLASS_3D_CONTROLLER << 8;
+
+        assert!(is_network_class(ETHERNET));
+        assert!(is_network_class(INFINIBAND));
+        assert!(!is_network_class(NVME));
+        assert!(!is_network_class(PCI_BRIDGE));
+        assert!(!is_network_class(GPU_3D));
     }
 
     #[test]

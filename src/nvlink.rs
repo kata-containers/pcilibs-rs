@@ -30,7 +30,7 @@ use std::path::Path;
 
 use crate::platform::is_nvswitch;
 use crate::platform::linux::{pci_functions, PciFunction, SwitchFunction};
-use crate::{attr_hex, attr_id, context, failed, normalize_bdf, slot, Sysfs};
+use crate::{attr_hex, attr_id, context, failed, is_virtual_function, normalize_bdf, slot, Sysfs};
 
 // Preserve the original discovery API for existing callers.
 pub use crate::platform::{discover_gpus, discover_topology as discover, GpuFunction, Topology};
@@ -101,10 +101,8 @@ pub(crate) fn discover_fabric(
         } else if function.vendor == MELLANOX {
             let device_path = sysfs.devices().join(&function.bdf);
             // A shared slot does not make an SR-IOV VF a management PF.
-            match fs::symlink_metadata(device_path.join("physfn")) {
-                Ok(_) => continue,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(context(e, device_path.display())),
+            if is_virtual_function(&device_path)? {
+                continue;
             }
             let path = device_path.join("vpd");
             let sw_mng = read_sw_mng(&path)?;
@@ -300,6 +298,22 @@ mod tests {
         discover(&fake.sysfs)?.management_ports(&fake.sysfs)
     }
 
+    /// The scan listed the function. Its directory is gone at the read.
+    #[test]
+    fn a_function_removed_after_the_scan_fails_the_fabric_read() {
+        let fake = testfs::fake();
+        let removed = PciFunction {
+            bdf: "0000:05:00.0".to_owned(),
+            vendor: MELLANOX,
+            class: 0x020700,
+        };
+
+        let err = discover_fabric(&fake.sysfs, &[removed]).err().unwrap();
+
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("0000:05:00.0"), "{err}");
+    }
+
     #[test]
     fn a_switch_with_a_programming_interface_is_a_direct_switch() {
         let switch = "0000:03:00.0";
@@ -485,11 +499,7 @@ mod tests {
             fake.add_connectx(&format!("0000:05:00.{function}"), function < 2);
         }
         fake.add_connectx("0000:05:00.5", true);
-        std::os::unix::fs::symlink(
-            fake.device("0000:05:00.0"),
-            fake.device("0000:05:00.5").join("physfn"),
-        )
-        .unwrap();
+        fake.set_physfn("0000:05:00.5", "0000:05:00.0");
         fake.add_connectx("0000:06:00.0", false);
         fake.add_connectx("0001:05:00.0", false);
         fake.add_pci_device("0000:05:00.4", 0x8086, 1, 0x020000, None);

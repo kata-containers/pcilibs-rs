@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
+use crate::pcie::{EXT_CAP_ACS, EXT_CAP_ATS};
 use crate::platform::{vendor, CLASS_BRIDGE_OTHER};
 use crate::{normalize_bdf, Sysfs};
 
@@ -96,6 +97,13 @@ impl Fake {
         self.add_pci_device(&address, vendor, device, class, None);
     }
 
+    /// Makes `vf` an SR-IOV virtual function of `pf` with the `physfn` link
+    /// the kernel puts in a virtual function's directory. `vf` must have
+    /// been added. `pf` need not exist.
+    pub fn set_physfn(&self, vf: &str, pf: &str) {
+        std::os::unix::fs::symlink(self.device(pf), self.device(vf).join("physfn")).unwrap();
+    }
+
     /// Writes a configuration space whose extended capability list is
     /// `caps`, each `(id, registers after the header)` chained in order from
     /// 0x100 and padded to a dword, as the specification lays them out.  The
@@ -114,6 +122,59 @@ impl Fake {
             offset += len;
         }
         fs::write(self.device(address).join("config"), config).unwrap();
+    }
+
+    /// Makes ACS the one extended capability of the function, with these
+    /// capability and control registers. The call replaces the whole list.
+    /// The capability is at 0x100.
+    pub fn set_acs(&self, address: &str, cap: u16, ctrl: u16) {
+        self.set_ext_capabilities(address, &[(EXT_CAP_ACS, &registers(cap, ctrl))]);
+    }
+
+    /// Makes ATS the one extended capability of the function, with a zero
+    /// capability register and this control register. The call replaces the
+    /// whole list.
+    pub fn set_ats(&self, address: &str, ctrl: u16) {
+        self.set_ext_capabilities(address, &[(EXT_CAP_ATS, &registers(0, ctrl))]);
+    }
+
+    /// Adds the tree of [`switch_path`]. The upstream ports, the NIC and the
+    /// GPU get a 4 KiB configuration space without an extended capability.
+    /// The root port and each downstream port get one 8-byte capability
+    /// before ACS.
+    pub fn add_switch_path(&self) {
+        use switch_path::{
+            DOWNSTREAM_PORTS, GPU, GPU_ID, KERNEL_ACS_CTRL, NIC, NIC_ID, PORT_ACS_CAP, PORT_ID,
+            ROOT_PORT, UPSTREAM_PORTS,
+        };
+        /// Advanced Error Reporting.
+        const EXT_CAP_AER: u16 = 0x0001;
+        let [upstream, nested] = UPSTREAM_PORTS;
+        let [to_nic, to_switch, to_gpu] = DOWNSTREAM_PORTS;
+        let (vendor, device, class) = PORT_ID;
+
+        self.add_pci_device(ROOT_PORT, vendor, device, class, None);
+        for (parent, port) in [
+            (ROOT_PORT, upstream),
+            (upstream, to_nic),
+            (upstream, to_switch),
+            (to_switch, nested),
+            (nested, to_gpu),
+        ] {
+            self.add_pci_device_under(parent, port, vendor, device, class);
+        }
+        self.add_pci_device_under(to_nic, NIC, NIC_ID.0, NIC_ID.1, NIC_ID.2);
+        self.add_pci_device_under(to_gpu, GPU, GPU_ID.0, GPU_ID.1, GPU_ID.2);
+
+        for function in [upstream, nested, NIC, GPU] {
+            self.set_ext_capabilities(function, &[]);
+        }
+        // A reader that tests only the first entry of the list finds no ACS
+        // on these ports.
+        let acs = registers(PORT_ACS_CAP, KERNEL_ACS_CTRL);
+        for port in [ROOT_PORT, to_nic, to_switch, to_gpu] {
+            self.set_ext_capabilities(port, &[(EXT_CAP_AER, &[0u8; 4]), (EXT_CAP_ACS, &acs)]);
+        }
     }
 
     /// Everything [`crate::PciDev`] reads to open a function: identity,
@@ -273,6 +334,69 @@ fn pci_function(sysfs: &Sysfs, address: &str, vendor: u16, device: u16, class: u
     path
 }
 
+/// The registers after the header of an ACS or an ATS capability. Both have
+/// a 16-bit capability register followed by a 16-bit control register.
+fn registers(cap: u16, ctrl: u16) -> [u8; 4] {
+    let (cap, ctrl) = (cap.to_le_bytes(), ctrl.to_le_bytes());
+    [cap[0], cap[1], ctrl[0], ctrl[1]]
+}
+
+/// The tree [`Fake::add_switch_path`] adds.
+///
+/// ```text
+/// 14:02.0 (root port, ACS)
+/// └── 15:00.0 (upstream)
+///     ├── 16:00.0 (downstream, ACS) ── 17:00.0 NIC
+///     └── 16:01.0 (downstream, ACS) ── 18:00.0 (upstream)
+///                                      └── 19:00.0 (downstream, ACS) ── 1a:00.0 GPU
+/// ```
+///
+/// The PCI Express base specification defines ACS for root ports, switch
+/// downstream ports and multi-function devices.
+///
+/// The addresses, the IDs and the ACS values are fixed. A consumer's tests
+/// compare against them.
+pub mod switch_path {
+    use crate::pcie::{
+        ACS_COMPLETION_REDIRECT, ACS_DIRECT_TRANSLATED, ACS_EGRESS_CONTROL, ACS_REQUEST_REDIRECT,
+        ACS_SOURCE_VALIDATION, ACS_TRANSLATION_BLOCKING, ACS_UPSTREAM_FORWARDING,
+    };
+
+    /// Vendor, device and 24-bit class, in the order
+    /// [`super::Fake::add_pci_device`] takes them. Every port of the tree has
+    /// `PORT_ID`.
+    pub const PORT_ID: (u16, u16, u32) = (0x15b3, 0x197c, 0x060400);
+    pub const NIC_ID: (u16, u16, u32) = (0x15b3, 0x1025, 0x020000);
+    /// The device ID is in the GH100 range of [`crate::gpu::CHIPS`].
+    /// [`crate::gpu::chip_for`] returns that chip.
+    pub const GPU_ID: (u16, u16, u32) = (0x10de, 0x2330, 0x030200);
+
+    pub const ROOT_PORT: &str = "0000:14:02.0";
+    /// The upstream port of the first switch, then of the second.
+    pub const UPSTREAM_PORTS: [&str; 2] = ["0000:15:00.0", "0000:18:00.0"];
+    /// The port above the NIC, the port above the second switch, and the port
+    /// above the GPU. [`crate::pcie::switch_ports`] returns all three for the
+    /// GPU. It returns the first two for the NIC.
+    pub const DOWNSTREAM_PORTS: [&str; 3] = ["0000:16:00.0", "0000:16:01.0", "0000:19:00.0"];
+    pub const NIC: &str = "0000:17:00.0";
+    pub const GPU: &str = "0000:1a:00.0";
+
+    /// A port with ACS advertises every isolation bit and Direct Translated
+    /// P2P.
+    pub const PORT_ACS_CAP: u16 = ACS_SOURCE_VALIDATION
+        | ACS_TRANSLATION_BLOCKING
+        | ACS_REQUEST_REDIRECT
+        | ACS_COMPLETION_REDIRECT
+        | ACS_UPSTREAM_FORWARDING
+        | ACS_EGRESS_CONTROL
+        | ACS_DIRECT_TRANSLATED;
+    /// The bits the kernel enables on such a port at enumeration.
+    pub const KERNEL_ACS_CTRL: u16 = ACS_SOURCE_VALIDATION
+        | ACS_REQUEST_REDIRECT
+        | ACS_COMPLETION_REDIRECT
+        | ACS_UPSTREAM_FORWARDING;
+}
+
 /// A ConnectX-7 as an InfiniBand controller: vendor, device, 24-bit class.
 const CONNECTX7_IB: (u16, u16, u32) = (0x15b3, 0x1021, 0x020700);
 
@@ -351,6 +475,47 @@ fn write_va(function: &Path, sw_mng: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A consumer's tests select the NIC by class and the GPU by device ID.
+    #[test]
+    fn the_switch_path_endpoints_classify_as_a_nic_and_a_known_gpu() {
+        use crate::platform::{is_network_class, is_nvidia_gpu};
+
+        let fake = fake();
+        fake.add_switch_path();
+
+        let class = |address| crate::attr_hex(&fake.device(address), "class").unwrap();
+        assert!(is_network_class(class(switch_path::NIC)));
+        let (vendor, device, _) = switch_path::GPU_ID;
+        assert!(is_nvidia_gpu(vendor.into(), class(switch_path::GPU)));
+        assert_eq!(
+            crate::attr_id(&fake.device(switch_path::GPU), "device").unwrap(),
+            device
+        );
+        assert_eq!(crate::gpu::chip_for(device).unwrap().name, "GH100");
+    }
+
+    /// The constants are built from the `pcie` bit constants. A swap of two
+    /// bit positions there changes these values.
+    #[test]
+    fn the_switch_path_acs_values_are_the_documented_register_values() {
+        assert_eq!(switch_path::PORT_ACS_CAP, 0x007f);
+        assert_eq!(switch_path::KERNEL_ACS_CTRL, 0x001d);
+    }
+
+    /// A walk that reads ATS opens the configuration space of every endpoint
+    /// below a port.
+    #[test]
+    fn each_endpoint_of_the_switch_path_has_a_configuration_space() {
+        let fake = fake();
+        fake.add_switch_path();
+
+        for endpoint in [switch_path::NIC, switch_path::GPU] {
+            let config = crate::pcie::Config::open(&fake.sysfs, endpoint).unwrap();
+
+            assert_eq!(config.ats().unwrap(), None);
+        }
+    }
 
     /// Sysfs spells the device the same on both sides of the link.
     #[test]
