@@ -362,11 +362,19 @@ pub fn children(sysfs: &Sysfs, address: &str) -> io::Result<Vec<String>> {
     Ok(children)
 }
 
-pub fn is_bridge(sysfs: &Sysfs, address: &str) -> bool {
-    sysfs
-        .device(address)
-        .and_then(|dir| attr_hex(&dir, "class").ok())
-        .is_some_and(|class| class >> 8 == CLASS_PCI_BRIDGE)
+/// Whether the function is a PCI-to-PCI bridge: a root port or a switch
+/// port.  An address sysfs does not list is an error.  A class that cannot
+/// be read is an error.  A walk that read either as "not a bridge" would
+/// drop a port and every function below it without a report.
+pub fn is_bridge(sysfs: &Sysfs, address: &str) -> io::Result<bool> {
+    let dir = sysfs.device(address).ok_or_else(|| {
+        failed(
+            io::ErrorKind::InvalidInput,
+            format!("{address:?} is not a PCI address"),
+        )
+    })?;
+
+    Ok(attr_hex(&dir, "class")? >> 8 == CLASS_PCI_BRIDGE)
 }
 
 /// A switch port with ACS, as [`switch_ports`] read it.  The port is a
@@ -414,7 +422,7 @@ pub fn switch_ports(sysfs: &Sysfs, address: &str) -> io::Result<Vec<SwitchPort>>
         // defines none for a single-function Switch Upstream Port in section
         // 6.12.1.3.
         for sibling in children(sysfs, &up)? {
-            if !is_bridge(sysfs, &sibling) {
+            if !is_bridge(sysfs, &sibling)? {
                 continue;
             }
             let Some(acs) = Config::open(sysfs, &sibling)?.acs()? else {
@@ -440,10 +448,14 @@ pub fn switch_ports(sysfs: &Sysfs, address: &str) -> io::Result<Vec<SwitchPort>>
 /// Returns what hangs off a port that is not a further switch.  Those are
 /// the devices a peer-to-peer request through the port is to or from.
 pub fn endpoints(sysfs: &Sysfs, port: &str) -> io::Result<Vec<String>> {
-    Ok(children(sysfs, port)?
-        .into_iter()
-        .filter(|child| !is_bridge(sysfs, child))
-        .collect())
+    let mut endpoints = Vec::new();
+    for child in children(sysfs, port)? {
+        if !is_bridge(sysfs, &child)? {
+            endpoints.push(child);
+        }
+    }
+
+    Ok(endpoints)
 }
 
 #[cfg(test)]
@@ -489,10 +501,49 @@ mod tests {
 
     #[rstest]
     fn a_bridge_is_known_by_its_class(switch: Fake) {
-        assert!(is_bridge(&switch.sysfs, "0000:16:00.0"));
-        assert!(!is_bridge(&switch.sysfs, "0000:1a:00.0"));
-        assert!(!is_bridge(&switch.sysfs, "0000:ff:00.0"));
-        assert!(!is_bridge(&switch.sysfs, "not an address"));
+        assert!(is_bridge(&switch.sysfs, "0000:16:00.0").unwrap());
+        assert!(!is_bridge(&switch.sysfs, "0000:1a:00.0").unwrap());
+    }
+
+    /// A function that is not there is not "not a bridge".
+    #[rstest]
+    fn a_function_without_a_class_is_not_classified(switch: Fake) {
+        assert_eq!(
+            is_bridge(&switch.sysfs, "0000:ff:00.0").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            is_bridge(&switch.sysfs, "not an address")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        std::fs::remove_file(switch.device(NIC).join("class")).unwrap();
+        let err = is_bridge(&switch.sysfs, NIC).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("0000:17:00.0/class"), "{err}");
+    }
+
+    /// A port the walk cannot classify is not skipped.  Skipping it would
+    /// drop the port and the functions below it from the result.
+    #[rstest]
+    fn a_port_whose_class_cannot_be_read_fails_the_walk(switch: Fake) {
+        std::fs::remove_file(switch.device(DOWNSTREAM_PORTS[0]).join("class")).unwrap();
+
+        let err = switch_ports(&switch.sysfs, GPU).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("0000:16:00.0/class"), "{err}");
+    }
+
+    #[rstest]
+    fn an_endpoint_whose_class_cannot_be_read_fails_the_listing(switch: Fake) {
+        std::fs::remove_file(switch.device(NIC).join("class")).unwrap();
+
+        let err = endpoints(&switch.sysfs, DOWNSTREAM_PORTS[0]).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("0000:17:00.0/class"), "{err}");
     }
 
     /// The NIC's port is on the GPU's path too, since a request between
