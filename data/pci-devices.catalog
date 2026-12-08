@@ -12,6 +12,9 @@
 # Sort numerically by all four identity columns, with * before exact IDs.
 # Filename does not select a vendor. Blank lines and # comments are ignored.
 #
+10de 1eb4 10de 157d gpu TU104 pcie
+10de 1eb8 * * gpu TU104 pcie
+10de 1eb9 * * gpu TU104 pcie
 10de 2321 * 1839 gpu GH100 pcie
 10de 2322 * 17a4 gpu GH100 pcie
 10de 2324 * 17a6 gpu GH100 sxm
